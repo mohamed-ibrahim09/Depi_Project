@@ -1,0 +1,210 @@
+# =============================================================================
+# grafana-deployment.yml — Grafana Kubernetes Deployment + LoadBalancer Service
+# =============================================================================
+# Responsible Role : Monitoring Engineer
+# Description      : Deploys Grafana on Kubernetes with:
+#                      1. PersistentVolumeClaim for dashboard/config storage
+#                      2. Deployment with admin password and Prometheus datasource env vars
+#                      3. LoadBalancer Service on port 3000
+#
+# SETUP STEPS:
+#   1. Deploy Prometheus first (monitoring/prometheus-deployment.yml)
+#   2. kubectl apply -f monitoring/grafana-deployment.yml
+#   3. kubectl get svc grafana-service   # wait for EXTERNAL-IP
+#   4. Open http://<EXTERNAL-IP>:3000
+#   5. Login: admin / <GF_SECURITY_ADMIN_PASSWORD>
+#   6. Datasource is auto-provisioned (see grafana-datasource.yml)
+#
+# VERIFICATION:
+#   kubectl get pods -l app=grafana
+#   kubectl logs deployment/grafana-deployment
+# =============================================================================
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 1. PersistentVolumeClaim — stores dashboards, plugins, and Grafana DB
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: grafana-pvc
+  namespace: default
+  labels:
+    app: grafana
+spec:
+  storageClassName: gp2       # Default EBS class on EKS (change for Minikube: standard)
+  accessModes:
+    - ReadWriteOnce           # Single pod mount (Grafana is single-instance)
+  resources:
+    requests:
+      storage: 5Gi            # 5 GB is sufficient for most dashboard setups
+
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# 2. ConfigMap — Grafana provisioning for datasources
+#    (Grafana auto-loads YAML files from /etc/grafana/provisioning/datasources/)
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-datasource-config
+  namespace: default
+  labels:
+    app: grafana
+data:
+  # This file is mounted into the provisioning directory so Grafana
+  # automatically adds Prometheus as a datasource on startup.
+  datasource.yml: |
+    apiVersion: 1
+    datasources:
+      - name:      Prometheus
+        type:      prometheus
+        access:    proxy
+        url:       http://prometheus-service:9090
+        isDefault: true
+        editable:  true
+        jsonData:
+          timeInterval: "15s"
+          httpMethod:   "POST"
+
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# 3. Deployment — the Grafana server pod
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana-deployment
+  namespace: default
+  labels:
+    app: grafana
+spec:
+  replicas: 1    # Grafana is stateful — single instance with PVC
+
+  selector:
+    matchLabels:
+      app: grafana
+
+  strategy:
+    type: Recreate    # Required for ReadWriteOnce PVC
+
+  template:
+    metadata:
+      labels:
+        app: grafana
+    spec:
+      # Security context — Grafana runs as user 472 by default
+      securityContext:
+        runAsUser:  472
+        runAsGroup: 472
+        fsGroup:    472
+
+      containers:
+        - name:  grafana
+          image: grafana/grafana:10.2.0   # Pin version for reproducibility
+          imagePullPolicy: IfNotPresent
+
+          ports:
+            - name:          http
+              containerPort: 3000
+              protocol:      TCP
+
+          # ── Environment variables ─────────────────────────────────────
+          env:
+            # Admin credentials
+            - name:  GF_SECURITY_ADMIN_USER
+              value: "admin"
+
+            # IMPORTANT: Change this password in production!
+            # Use a Kubernetes Secret for production deployments:
+            #   kubectl create secret generic grafana-secret \
+            #     --from-literal=admin-password='YourStrongPassword'
+            - name:  GF_SECURITY_ADMIN_PASSWORD
+              value: "Admin@123"          # ← CHANGE THIS
+
+            # Disable Grafana's sign-up page
+            - name:  GF_USERS_ALLOW_SIGN_UP
+              value: "false"
+
+            # Server settings
+            - name:  GF_SERVER_HTTP_PORT
+              value: "3000"
+
+            # Enable anonymous access to dashboards (optional — remove for strict auth)
+            - name:  GF_AUTH_ANONYMOUS_ENABLED
+              value: "false"
+
+            # Plugin auto-install (optional)
+            - name:  GF_INSTALL_PLUGINS
+              value: "grafana-clock-panel,grafana-simple-json-datasource"
+
+            # Path where provisioning files are read
+            - name:  GF_PATHS_PROVISIONING
+              value: "/etc/grafana/provisioning"
+
+          # Resource limits
+          resources:
+            requests:
+              cpu:    "100m"
+              memory: "256Mi"
+            limits:
+              cpu:    "300m"
+              memory: "512Mi"
+
+          # Readiness probe — wait for Grafana API to be ready
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: 3000
+            initialDelaySeconds: 20
+            periodSeconds:       10
+            failureThreshold:    5
+
+          # Liveness probe — restart if Grafana hangs
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 3000
+            initialDelaySeconds: 60
+            periodSeconds:       30
+            failureThreshold:    3
+
+          volumeMounts:
+            # Persistent storage for dashboards, plugins, Grafana SQLite DB
+            - name:      grafana-data
+              mountPath: /var/lib/grafana
+
+            # Auto-provisioned datasource
+            - name:      grafana-datasource
+              mountPath: /etc/grafana/provisioning/datasources
+
+      volumes:
+        - name: grafana-data
+          persistentVolumeClaim:
+            claimName: grafana-pvc
+
+        - name: grafana-datasource
+          configMap:
+            name: grafana-datasource-config
+
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# 4. Service — exposes Grafana externally via AWS ELB
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana-service
+  namespace: default
+  labels:
+    app: grafana
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-type: "nlb"
+spec:
+  type: LoadBalancer
+  selector:
+    app: grafana
+  ports:
+    - name:       http
+      protocol:   TCP
+      port:       3000         # External port users access
+      targetPort: 3000         # Container port

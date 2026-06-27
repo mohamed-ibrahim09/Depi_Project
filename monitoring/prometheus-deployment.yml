@@ -1,0 +1,325 @@
+# =============================================================================
+# prometheus-deployment.yml — Full Prometheus Kubernetes Stack
+# =============================================================================
+# Responsible Role : Monitoring Engineer
+# Description      : Deploys Prometheus on Kubernetes with:
+#                      1. ServiceAccount + ClusterRole (RBAC for K8s scraping)
+#                      2. ConfigMap  (prometheus.yml + alert_rules.yml)
+#                      3. PersistentVolumeClaim (data storage)
+#                      4. Deployment (the Prometheus pod)
+#                      5. ClusterIP Service (internal access on port 9090)
+#
+# SETUP STEPS:
+#   1. kubectl apply -f monitoring/prometheus-deployment.yml
+#   2. kubectl get pods -l app=prometheus        # wait for Running
+#   3. kubectl port-forward svc/prometheus-service 9090:9090
+#   4. Open http://localhost:9090/targets        # verify all targets are UP
+#
+# CLEANUP:
+#   kubectl delete -f monitoring/prometheus-deployment.yml
+# =============================================================================
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 1. ServiceAccount — identity Prometheus uses inside the cluster
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  namespace: default
+
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# 2. ClusterRole — permissions Prometheus needs to scrape the K8s API
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: prometheus
+rules:
+  # Required to discover endpoints, services, pods, and nodes
+  - apiGroups: [""]
+    resources:
+      - nodes
+      - nodes/proxy
+      - services
+      - endpoints
+      - pods
+    verbs: ["get", "list", "watch"]
+
+  # Required to scrape Kubernetes API server metrics
+  - nonResourceURLs:
+      - "/metrics"
+      - "/metrics/cadvisor"
+    verbs: ["get"]
+
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# 3. ClusterRoleBinding — binds the ClusterRole to the ServiceAccount
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prometheus
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind:     ClusterRole
+  name:     prometheus
+subjects:
+  - kind:      ServiceAccount
+    name:      prometheus
+    namespace: default
+
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# 4. ConfigMap — holds prometheus.yml and alert_rules.yml
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: default
+  labels:
+    app: prometheus
+data:
+  # ── Main Prometheus configuration ────────────────────────────────────────
+  prometheus.yml: |
+    global:
+      scrape_interval:     15s
+      evaluation_interval: 15s
+      scrape_timeout:      10s
+      external_labels:
+        cluster:     'eks-regapp-cluster'
+        environment: 'production'
+
+    alerting:
+      alertmanagers:
+        - static_configs:
+            - targets: ['alertmanager-service:9093']
+
+    rule_files:
+      - '/etc/prometheus/alert_rules.yml'
+
+    scrape_configs:
+      - job_name: 'regapp'
+        metrics_path: '/actuator/prometheus'
+        static_configs:
+          - targets: ['regapp-service:8080']
+
+      - job_name: 'node-exporter'
+        static_configs:
+          - targets:
+              - 'ansible-server-ip:9100'
+              - 'k8s-worker-node-1-ip:9100'
+
+      - job_name: 'jenkins'
+        metrics_path: '/prometheus'
+        scrape_interval: 30s
+        static_configs:
+          - targets: ['jenkins-server-ip:8080']
+
+      - job_name: 'kubernetes-apiservers'
+        kubernetes_sd_configs:
+          - role: endpoints
+        scheme: https
+        tls_config:
+          ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          insecure_skip_verify: false
+        bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_namespace,
+                            __meta_kubernetes_service_name,
+                            __meta_kubernetes_endpoint_port_name]
+            action: keep
+            regex:  default;kubernetes;https
+
+      - job_name: 'prometheus'
+        static_configs:
+          - targets: ['localhost:9090']
+
+  # ── Alerting rules ────────────────────────────────────────────────────────
+  alert_rules.yml: |
+    groups:
+      - name: infrastructure_availability
+        interval: 15s
+        rules:
+          - alert: InstanceDown
+            expr: up == 0
+            for: 1m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Instance {{ $labels.instance }} is DOWN"
+              description: "{{ $labels.instance }} has been down for > 1 minute."
+
+      - name: resource_saturation
+        interval: 30s
+        rules:
+          - alert: HighCPUUsage
+            expr: >
+              (1 - avg by(instance)(rate(node_cpu_seconds_total{mode="idle"}[5m]))) * 100 > 80
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "High CPU on {{ $labels.instance }}: {{ printf \"%.1f\" $value }}%"
+
+          - alert: HighMemoryUsage
+            expr: >
+              ((node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes)
+               / node_memory_MemTotal_bytes) * 100 > 85
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "High Memory on {{ $labels.instance }}: {{ printf \"%.1f\" $value }}%"
+
+      - name: kubernetes_pod_health
+        interval: 30s
+        rules:
+          - alert: PodCrashLooping
+            expr: rate(kube_pod_container_status_restarts_total[15m]) * 60 * 15 > 0
+            for: 5m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Pod {{ $labels.pod }} is crash-looping"
+
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# 5. PersistentVolumeClaim — stores Prometheus time-series data across restarts
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: prometheus-pvc
+  namespace: default
+  labels:
+    app: prometheus
+spec:
+  # 'gp2' is the default EBS storage class on EKS (change for other providers)
+  storageClassName: gp2
+  accessModes:
+    - ReadWriteOnce      # Only one pod can mount this at a time (suitable for Prometheus)
+  resources:
+    requests:
+      storage: 10Gi      # 10 GB initial storage — increase for longer retention
+
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# 6. Deployment — the Prometheus server pod
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus-deployment
+  namespace: default
+  labels:
+    app: prometheus
+spec:
+  replicas: 1    # Prometheus is stateful — run a single instance with PVC
+
+  selector:
+    matchLabels:
+      app: prometheus
+
+  # Recreate strategy — required because PVC only supports ReadWriteOnce
+  strategy:
+    type: Recreate
+
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      serviceAccountName: prometheus   # Use the ServiceAccount we created above
+
+      # Security context — run as non-root user (Prometheus best practice)
+      securityContext:
+        runAsUser:  65534   # 'nobody' user
+        runAsGroup: 65534
+        fsGroup:    65534   # Ensures PVC files are group-accessible
+
+      containers:
+        - name:  prometheus
+          image: prom/prometheus:v2.48.0   # Pin to a specific version for reproducibility
+          imagePullPolicy: IfNotPresent
+
+          args:
+            - '--config.file=/etc/prometheus/prometheus.yml'
+            - '--storage.tsdb.path=/prometheus/data'
+            - '--storage.tsdb.retention.time=15d'    # Keep 15 days of data
+            - '--web.enable-lifecycle'                # Allow /-/reload via HTTP POST
+            - '--web.console.libraries=/usr/share/prometheus/console_libraries'
+            - '--web.console.templates=/usr/share/prometheus/consoles'
+
+          ports:
+            - name:          http
+              containerPort: 9090
+              protocol:      TCP
+
+          # Resource limits (adjust based on your cluster capacity)
+          resources:
+            requests:
+              cpu:    "200m"
+              memory: "512Mi"
+            limits:
+              cpu:    "500m"
+              memory: "1Gi"
+
+          # Readiness probe — only serve traffic when ready
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: 9090
+            initialDelaySeconds: 10
+            periodSeconds:       5
+            failureThreshold:    3
+
+          # Liveness probe — restart if Prometheus becomes unresponsive
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: 9090
+            initialDelaySeconds: 30
+            periodSeconds:       15
+            failureThreshold:    3
+
+          volumeMounts:
+            # Mount prometheus.yml and alert_rules.yml from ConfigMap
+            - name:      prometheus-config-volume
+              mountPath: /etc/prometheus
+
+            # Mount PVC for persistent data storage
+            - name:      prometheus-data
+              mountPath: /prometheus/data
+
+      volumes:
+        - name: prometheus-config-volume
+          configMap:
+            name: prometheus-config       # ConfigMap defined above
+
+        - name: prometheus-data
+          persistentVolumeClaim:
+            claimName: prometheus-pvc    # PVC defined above
+
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# 7. Service — exposes Prometheus internally (ClusterIP)
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus-service
+  namespace: default
+  labels:
+    app: prometheus
+spec:
+  type: ClusterIP      # Internal only — Grafana accesses it by DNS name
+  selector:
+    app: prometheus
+  ports:
+    - name:       http
+      protocol:   TCP
+      port:       9090           # Port used by Grafana datasource URL
+      targetPort: 9090

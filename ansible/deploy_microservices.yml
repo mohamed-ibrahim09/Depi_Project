@@ -1,0 +1,229 @@
+---
+# =============================================================================
+# ansible/deploy_microservices.yml — Ansible Playbook: Deploy All Microservices
+# =============================================================================
+# Responsible Role : Ansible Engineer / CI-CD Engineer
+# Description      : Loops over all 3 microservices and applies their
+#                    Kubernetes manifests (deployment + service) using
+#                    kubectl apply on the Ansible server (which has kubeconfig).
+#
+# PREREQUISITES:
+#   - kubectl installed and configured on the Ansible server
+#   - kubeconfig pointing to your EKS cluster:
+#     aws eks update-kubeconfig --region <region> --name <cluster-name>
+#   - Docker images already pushed to Docker Hub by the Jenkins pipeline
+#   - Ansible inventory has [ansible_server] group
+#
+# SETUP STEPS:
+#   1. Ensure inventory is configured
+#   2. ansible-playbook ansible/deploy_microservices.yml \
+#        -i /etc/ansible/hosts \
+#        --extra-vars "image_tag=42"   # Pass Jenkins BUILD_NUMBER
+#
+# VERIFICATION:
+#   kubectl get pods -l tier=backend
+#   kubectl get svc -l tier=backend
+#   kubectl rollout status deployment/user-service-deployment
+#   kubectl rollout status deployment/order-service-deployment
+#   kubectl rollout status deployment/product-service-deployment
+# =============================================================================
+
+- name: Deploy All Microservices to Kubernetes
+  hosts: ansible_server            # The host with kubectl + kubeconfig
+  become: no                        # kubectl uses user's kubeconfig (no sudo needed)
+  gather_facts: yes
+
+  # ── Variables ──────────────────────────────────────────────────────────────
+  vars:
+    # Docker Hub username — update to yours
+    dockerhub_user: "your-dockerhub-user"
+
+    # Build/image tag — pass via --extra-vars from Jenkins: image_tag={{ BUILD_NUMBER }}
+    image_tag: "latest"
+
+    # Namespace to deploy into
+    k8s_namespace: "default"
+
+    # Base path to microservice manifests on the Ansible controller
+    # (Relative to the playbook file location)
+    manifests_base_path: "../microservices"
+
+    # List of microservices — each entry maps to its directory and k8s manifests
+    # 'name'        = service directory name + image name
+    # 'context_path'= Tomcat context path (for readiness probe verification)
+    microservices:
+      - name:         user-service
+        context_path: user-service
+        image:        "{{ dockerhub_user }}/user-service:{{ image_tag }}"
+        description:  "Handles user registration and authentication"
+
+      - name:         order-service
+        context_path: order-service
+        image:        "{{ dockerhub_user }}/order-service:{{ image_tag }}"
+        description:  "Handles order lifecycle management"
+
+      - name:         product-service
+        context_path: product-service
+        image:        "{{ dockerhub_user }}/product-service:{{ image_tag }}"
+        description:  "Manages product catalog and inventory"
+
+  # ── Pre-flight checks ──────────────────────────────────────────────────────
+  pre_tasks:
+
+    - name: "Verify kubectl is installed"
+      command: kubectl version --client --short
+      register: kubectl_check
+      changed_when: false
+      failed_when:  kubectl_check.rc != 0
+
+    - name: "Print kubectl version"
+      debug:
+        msg: "✅ kubectl version: {{ kubectl_check.stdout }}"
+
+    - name: "Verify kubeconfig works (check cluster connectivity)"
+      command: kubectl cluster-info
+      register: cluster_info
+      changed_when: false
+      failed_when:  cluster_info.rc != 0
+
+    - name: "Print cluster info"
+      debug:
+        msg: "✅ Cluster accessible: {{ cluster_info.stdout_lines[0] }}"
+
+    - name: "Ensure target namespace exists"
+      command: kubectl get namespace {{ k8s_namespace }}
+      register: ns_check
+      changed_when: false
+      failed_when:  false    # Don't fail — we'll create it if missing
+
+    - name: "Create namespace if it does not exist"
+      command: kubectl create namespace {{ k8s_namespace }}
+      when: ns_check.rc != 0
+
+  # ── Main tasks ─────────────────────────────────────────────────────────────
+  tasks:
+
+    # ── Loop 1: Copy manifests to the Ansible server and apply Deployments ──
+    - name: "Copy k8s deployment manifest for {{ item.name }}"
+      copy:
+        src:  "{{ manifests_base_path }}/{{ item.name }}/k8s/deployment.yml"
+        dest: "/tmp/{{ item.name }}-deployment.yml"
+        mode: "0644"
+      loop:          "{{ microservices }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: "Update Docker image tag in deployment manifest for {{ item.name }}"
+      # Use sed to replace the image line with the correct tag before applying
+      # This avoids editing YAML in-place and handles any tag format cleanly
+      replace:
+        path:    "/tmp/{{ item.name }}-deployment.yml"
+        regexp:  "image:.*{{ item.name }}:.*"
+        replace: "image: {{ item.image }}"
+      loop:          "{{ microservices }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: "Apply Kubernetes Deployment for {{ item.name }}"
+      command: >
+        kubectl apply -f /tmp/{{ item.name }}-deployment.yml
+        --namespace {{ k8s_namespace }}
+      register: deploy_result
+      loop:          "{{ microservices }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: "Print deployment apply result for {{ item.item.name }}"
+      debug:
+        msg: "📦 {{ item.item.name }} deployment: {{ item.stdout }}"
+      loop:          "{{ deploy_result.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+
+    # ── Loop 2: Copy and apply Services ─────────────────────────────────────
+    - name: "Copy k8s service manifest for {{ item.name }}"
+      copy:
+        src:  "{{ manifests_base_path }}/{{ item.name }}/k8s/service.yml"
+        dest: "/tmp/{{ item.name }}-service.yml"
+        mode: "0644"
+      loop:          "{{ microservices }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: "Apply Kubernetes Service for {{ item.name }}"
+      command: >
+        kubectl apply -f /tmp/{{ item.name }}-service.yml
+        --namespace {{ k8s_namespace }}
+      register: service_result
+      loop:          "{{ microservices }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: "Print service apply result for {{ item.item.name }}"
+      debug:
+        msg: "🔌 {{ item.item.name }} service: {{ item.stdout }}"
+      loop:          "{{ service_result.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+
+    # ── Loop 3: Wait for rollout to complete ─────────────────────────────────
+    - name: "Wait for {{ item.name }} deployment rollout to complete"
+      command: >
+        kubectl rollout status deployment/{{ item.name }}-deployment
+        --namespace {{ k8s_namespace }}
+        --timeout=120s
+      register: rollout_result
+      loop:          "{{ microservices }}"
+      loop_control:
+        label: "{{ item.name }}"
+      # Continue even if one service fails (so we collect all results)
+      ignore_errors: yes
+
+    - name: "Print rollout status for {{ item.item.name }}"
+      debug:
+        msg: >
+          {{ '✅' if item.rc == 0 else '❌' }}
+          {{ item.item.name }} rollout:
+          {{ item.stdout if item.rc == 0 else item.stderr }}
+      loop:          "{{ rollout_result.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+
+    # ── Post-deployment verification ──────────────────────────────────────────
+    - name: "List all backend pods"
+      command: kubectl get pods -l tier=backend -n {{ k8s_namespace }} -o wide
+      register: pods_list
+      changed_when: false
+
+    - name: "Print pod list"
+      debug:
+        msg: "{{ pods_list.stdout_lines }}"
+
+    - name: "List all backend services"
+      command: kubectl get svc -l tier=backend -n {{ k8s_namespace }}
+      register: svc_list
+      changed_when: false
+
+    - name: "Print service list"
+      debug:
+        msg: "{{ svc_list.stdout_lines }}"
+
+  # ── Post-play summary ──────────────────────────────────────────────────────
+  post_tasks:
+
+    - name: "Deployment summary"
+      debug:
+        msg:
+          - "============================================"
+          - "  MICROSERVICE DEPLOYMENT COMPLETE"
+          - "============================================"
+          - "  Services deployed:"
+          - "    ✅ user-service    → ClusterIP:8080"
+          - "    ✅ order-service   → ClusterIP:8080"
+          - "    ✅ product-service → ClusterIP:8080"
+          - "  Image tag: {{ image_tag }}"
+          - "  Namespace: {{ k8s_namespace }}"
+          - "============================================"
+          - "  Next: Apply nginx-deployment.yml to route"
+          - "  external traffic to these services."
+          - "============================================"

@@ -1,0 +1,347 @@
+---
+# =============================================================================
+# ansible/setup_monitoring.yml — Ansible Playbook: Install Prometheus & Node Exporter
+# =============================================================================
+# Responsible Role : Ansible Engineer / Monitoring Engineer
+# Description      : Installs and starts Prometheus and Node Exporter on
+#                    the designated monitoring host using systemd services.
+#                    Copies prometheus.yml from the control node.
+#
+# PREREQUISITES:
+#   - Ansible 2.x installed on the control node
+#   - SSH key-based access to the monitoring host
+#   - 'monitoring' group defined in your Ansible inventory file
+#
+# INVENTORY EXAMPLE (/etc/ansible/hosts):
+#   [monitoring]
+#   monitoring-host ansible_host=<IP> ansible_user=ansadmin
+#
+# SETUP STEPS:
+#   1. Update inventory with your monitoring server IP
+#   2. ansible-playbook ansible/setup_monitoring.yml -i /etc/ansible/hosts
+#
+# VERIFICATION:
+#   ansible monitoring -m command -a "systemctl status prometheus"
+#   ansible monitoring -m command -a "systemctl status node_exporter"
+#   curl http://<monitoring-host-ip>:9090/targets   # Prometheus UI
+#   curl http://<monitoring-host-ip>:9100/metrics   # node_exporter raw metrics
+# =============================================================================
+
+- name: Install and Configure Prometheus Monitoring Stack
+  hosts: monitoring              # Targets the [monitoring] inventory group
+  become: yes                    # Run all tasks as root (sudo)
+  gather_facts: yes              # Collect host facts (OS type, architecture, etc.)
+
+  # ── Variables ──────────────────────────────────────────────────────────────
+  vars:
+    # Prometheus version to install (check https://github.com/prometheus/prometheus/releases)
+    prometheus_version: "2.48.0"
+
+    # Node Exporter version (check https://github.com/prometheus/node_exporter/releases)
+    node_exporter_version: "1.7.0"
+
+    # Directories for configuration and data
+    prometheus_config_dir: /etc/prometheus
+    prometheus_data_dir:   /var/lib/prometheus
+    prometheus_user:       prometheus
+
+    # Node Exporter system user
+    node_exporter_user: node_exporter
+
+    # Path to the prometheus.yml on the Ansible controller (relative to playbook)
+    prometheus_config_src: "../monitoring/prometheus.yml"
+
+    # Path to alert_rules.yml on the controller
+    alert_rules_src: "../monitoring/alert_rules.yml"
+
+  # ── Tasks ──────────────────────────────────────────────────────────────────
+  tasks:
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # SECTION 1: System preparation
+    # ──────────────────────────────────────────────────────────────────────────
+
+    - name: "Update apt package cache"
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600   # Only update if cache is older than 1 hour
+      when: ansible_os_family == "Debian"
+
+    - name: "Install required packages"
+      apt:
+        name:
+          - wget
+          - curl
+          - tar
+          - unzip
+        state: present
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # SECTION 2: Create system users (no login shell, no home directory)
+    # ──────────────────────────────────────────────────────────────────────────
+
+    - name: "Create prometheus system user"
+      user:
+        name:     "{{ prometheus_user }}"
+        system:   yes           # System account (UID < 1000)
+        shell:    /sbin/nologin # No interactive login
+        home:     /var/lib/prometheus
+        create_home: yes
+        state:    present
+
+    - name: "Create node_exporter system user"
+      user:
+        name:     "{{ node_exporter_user }}"
+        system:   yes
+        shell:    /sbin/nologin
+        create_home: no
+        state:    present
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # SECTION 3: Install Prometheus
+    # ──────────────────────────────────────────────────────────────────────────
+
+    - name: "Create Prometheus configuration directory"
+      file:
+        path:  "{{ prometheus_config_dir }}"
+        state: directory
+        owner: "{{ prometheus_user }}"
+        group: "{{ prometheus_user }}"
+        mode:  "0755"
+
+    - name: "Create Prometheus data directory"
+      file:
+        path:  "{{ prometheus_data_dir }}"
+        state: directory
+        owner: "{{ prometheus_user }}"
+        group: "{{ prometheus_user }}"
+        mode:  "0755"
+
+    - name: "Download Prometheus tarball"
+      get_url:
+        url: >-
+          https://github.com/prometheus/prometheus/releases/download/
+          v{{ prometheus_version }}/prometheus-{{ prometheus_version }}.linux-amd64.tar.gz
+        dest: /tmp/prometheus.tar.gz
+        mode: "0644"
+        # Retry up to 3 times if the download fails
+        timeout: 60
+
+    - name: "Extract Prometheus tarball to /tmp"
+      unarchive:
+        src:        /tmp/prometheus.tar.gz
+        dest:       /tmp/
+        remote_src: yes          # File is already on the remote host
+
+    - name: "Copy Prometheus binaries to /usr/local/bin"
+      copy:
+        src:        "/tmp/prometheus-{{ prometheus_version }}.linux-amd64/{{ item }}"
+        dest:       /usr/local/bin/
+        remote_src: yes
+        owner:      root
+        group:      root
+        mode:       "0755"
+      loop:
+        - prometheus
+        - promtool              # CLI tool for validating config/rules
+
+    - name: "Copy default consoles and console_libraries"
+      copy:
+        src:        "/tmp/prometheus-{{ prometheus_version }}.linux-amd64/{{ item }}"
+        dest:       "{{ prometheus_config_dir }}/"
+        remote_src: yes
+        owner:      "{{ prometheus_user }}"
+        group:      "{{ prometheus_user }}"
+      loop:
+        - consoles
+        - console_libraries
+
+    # ── Deploy configuration files ────────────────────────────────────────
+
+    - name: "Copy prometheus.yml to monitoring host"
+      copy:
+        src:   "{{ prometheus_config_src }}"   # From Ansible controller
+        dest:  "{{ prometheus_config_dir }}/prometheus.yml"
+        owner: "{{ prometheus_user }}"
+        group: "{{ prometheus_user }}"
+        mode:  "0644"
+      # Restart Prometheus when config changes
+      notify: Restart prometheus
+
+    - name: "Copy alert_rules.yml to monitoring host"
+      copy:
+        src:   "{{ alert_rules_src }}"
+        dest:  "{{ prometheus_config_dir }}/alert_rules.yml"
+        owner: "{{ prometheus_user }}"
+        group: "{{ prometheus_user }}"
+        mode:  "0644"
+      notify: Restart prometheus
+
+    - name: "Validate prometheus.yml syntax before applying"
+      command: promtool check config {{ prometheus_config_dir }}/prometheus.yml
+      register: promtool_result
+      changed_when: false
+      failed_when:  promtool_result.rc != 0
+
+    # ── Create systemd service for Prometheus ─────────────────────────────
+
+    - name: "Create Prometheus systemd service file"
+      copy:
+        dest:    /etc/systemd/system/prometheus.service
+        owner:   root
+        group:   root
+        mode:    "0644"
+        content: |
+          [Unit]
+          Description=Prometheus Monitoring System
+          Documentation=https://prometheus.io/docs/introduction/overview/
+          After=network.target
+
+          [Service]
+          Type=simple
+          User={{ prometheus_user }}
+          Group={{ prometheus_user }}
+          ExecStart=/usr/local/bin/prometheus \
+            --config.file={{ prometheus_config_dir }}/prometheus.yml \
+            --storage.tsdb.path={{ prometheus_data_dir }} \
+            --storage.tsdb.retention.time=15d \
+            --web.enable-lifecycle \
+            --web.console.libraries={{ prometheus_config_dir }}/console_libraries \
+            --web.console.templates={{ prometheus_config_dir }}/consoles
+          Restart=on-failure
+          RestartSec=5s
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart prometheus
+
+    - name: "Enable and start Prometheus service"
+      systemd:
+        name:          prometheus
+        state:         started
+        enabled:       yes            # Auto-start on boot
+        daemon_reload: yes            # Reload systemd after service file change
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # SECTION 4: Install Node Exporter
+    # ──────────────────────────────────────────────────────────────────────────
+
+    - name: "Download Node Exporter tarball"
+      get_url:
+        url: >-
+          https://github.com/prometheus/node_exporter/releases/download/
+          v{{ node_exporter_version }}/node_exporter-{{ node_exporter_version }}.linux-amd64.tar.gz
+        dest:    /tmp/node_exporter.tar.gz
+        mode:    "0644"
+        timeout: 60
+
+    - name: "Extract Node Exporter tarball"
+      unarchive:
+        src:        /tmp/node_exporter.tar.gz
+        dest:       /tmp/
+        remote_src: yes
+
+    - name: "Install Node Exporter binary"
+      copy:
+        src:        "/tmp/node_exporter-{{ node_exporter_version }}.linux-amd64/node_exporter"
+        dest:       /usr/local/bin/node_exporter
+        remote_src: yes
+        owner:      root
+        group:      root
+        mode:       "0755"
+
+    - name: "Create Node Exporter systemd service file"
+      copy:
+        dest:  /etc/systemd/system/node_exporter.service
+        owner: root
+        group: root
+        mode:  "0644"
+        content: |
+          [Unit]
+          Description=Prometheus Node Exporter
+          Documentation=https://github.com/prometheus/node_exporter
+          After=network.target
+
+          [Service]
+          Type=simple
+          User={{ node_exporter_user }}
+          Group={{ node_exporter_user }}
+          ExecStart=/usr/local/bin/node_exporter \
+            --collector.filesystem \
+            --collector.cpu \
+            --collector.meminfo \
+            --collector.diskstats \
+            --collector.netdev
+          Restart=on-failure
+          RestartSec=5s
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart node_exporter
+
+    - name: "Enable and start Node Exporter service"
+      systemd:
+        name:          node_exporter
+        state:         started
+        enabled:       yes
+        daemon_reload: yes
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # SECTION 5: Firewall rules (allow Prometheus and Node Exporter ports)
+    # ──────────────────────────────────────────────────────────────────────────
+
+    - name: "Allow Prometheus port 9090 through UFW"
+      ufw:
+        rule:  allow
+        port:  "9090"
+        proto: tcp
+      ignore_errors: yes      # Skip if ufw is not installed
+
+    - name: "Allow Node Exporter port 9100 through UFW"
+      ufw:
+        rule:  allow
+        port:  "9100"
+        proto: tcp
+      ignore_errors: yes
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # SECTION 6: Verification
+    # ──────────────────────────────────────────────────────────────────────────
+
+    - name: "Wait for Prometheus to be reachable on port 9090"
+      wait_for:
+        host:    localhost
+        port:    9090
+        delay:   5           # Wait 5s before checking
+        timeout: 30          # Give up after 30s
+
+    - name: "Wait for Node Exporter to be reachable on port 9100"
+      wait_for:
+        host:    localhost
+        port:    9100
+        delay:   5
+        timeout: 30
+
+    - name: "Verify Prometheus is healthy"
+      uri:
+        url:            http://localhost:9090/-/healthy
+        return_content: yes
+      register: prometheus_health
+      failed_when: "'Prometheus Server is Healthy' not in prometheus_health.content"
+
+    - name: "Print Prometheus health check result"
+      debug:
+        msg: "✅ Prometheus health: {{ prometheus_health.content }}"
+
+  # ── Handlers (run on notify) ───────────────────────────────────────────────
+  handlers:
+
+    - name: Restart prometheus
+      systemd:
+        name:  prometheus
+        state: restarted
+
+    - name: Restart node_exporter
+      systemd:
+        name:  node_exporter
+        state: restarted

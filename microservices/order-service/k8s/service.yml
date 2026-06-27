@@ -1,0 +1,27 @@
+# =============================================================================
+# k8s/service.yml — order-service Kubernetes ClusterIP Service
+# =============================================================================
+# Responsible Role : CI-CD Engineer
+# DNS name: order-service:8080 (accessible from within the cluster)
+#
+# SETUP STEPS:
+#   kubectl apply -f microservices/order-service/k8s/service.yml
+# =============================================================================
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: order-service
+  namespace: default
+  labels:
+    app:  order-service
+    tier: backend
+spec:
+  type: ClusterIP
+  selector:
+    app: order-service
+  ports:
+    - name:       http
+      protocol:   TCP
+      port:       8080
+      targetPort: 8080

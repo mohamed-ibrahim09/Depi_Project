@@ -1,0 +1,152 @@
+# =============================================================================
+# alert_rules.yml — Prometheus Alerting Rules
+# =============================================================================
+# Responsible Role : Monitoring Engineer
+# Description      : Defines critical alerts for:
+#                      - InstanceDown
+#                      - HighCPUUsage
+#                      - HighMemoryUsage
+#                      - PodCrashLooping
+#
+# SETUP STEPS:
+#   1. Place this file at: /etc/prometheus/alert_rules.yml
+#      (or mount it in the Prometheus ConfigMap in prometheus-deployment.yml)
+#   2. Reload Prometheus: curl -X POST http://localhost:9090/-/reload
+#      OR: sudo systemctl reload prometheus
+#
+# VERIFICATION:
+#   # Open Prometheus UI → Alerts tab
+#   kubectl port-forward svc/prometheus-service 9090:9090
+#   # Visit: http://localhost:9090/alerts
+#   # All rules should appear (green = inactive, red = firing)
+# =============================================================================
+
+groups:
+
+  # ── Group 1: Infrastructure Availability ────────────────────────────────
+  - name: infrastructure_availability
+    # Rules in this group are evaluated every 15 seconds
+    interval: 15s
+    rules:
+
+      # ── Alert 1: InstanceDown ────────────────────────────────────────────
+      # Fires when any monitored target stops responding to scrapes.
+      - alert: InstanceDown
+        # 'up' metric is 1 when the instance is reachable, 0 when not.
+        expr: up == 0
+        # Only fire after the instance has been down for more than 1 minute
+        # (prevents false alarms from brief restarts)
+        for: 1m
+        labels:
+          severity: critical
+          team:     devops
+        annotations:
+          summary:     "Instance {{ $labels.instance }} is DOWN"
+          description: >
+            Target {{ $labels.instance }} (job: {{ $labels.job }})
+            has been unreachable for more than 1 minute.
+            Check the service, pod, or host for failures.
+
+  # ── Group 2: Resource Saturation ────────────────────────────────────────
+  - name: resource_saturation
+    interval: 30s
+    rules:
+
+      # ── Alert 2: HighCPUUsage ────────────────────────────────────────────
+      # Fires when average CPU idle < 20% (i.e., usage > 80%) for 5 minutes.
+      # Uses node_exporter metric: node_cpu_seconds_total
+      - alert: HighCPUUsage
+        expr: >
+          (1 - avg by(instance) (
+            rate(node_cpu_seconds_total{mode="idle"}[5m])
+          )) * 100 > 80
+        for: 5m
+        labels:
+          severity: warning
+          team:     devops
+        annotations:
+          summary:     "High CPU usage on {{ $labels.instance }}"
+          description: >
+            CPU usage on {{ $labels.instance }} has been above 80%
+            for more than 5 minutes.
+            Current value: {{ printf "%.1f" $value }}%.
+            Consider scaling the node or investigating CPU-intensive processes.
+
+      # ── Alert 3: HighMemoryUsage ─────────────────────────────────────────
+      # Fires when memory usage exceeds 85% for 5 minutes.
+      # Calculation: used_mem / total_mem * 100
+      - alert: HighMemoryUsage
+        expr: >
+          (
+            (node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes)
+            / node_memory_MemTotal_bytes
+          ) * 100 > 85
+        for: 5m
+        labels:
+          severity: warning
+          team:     devops
+        annotations:
+          summary:     "High memory usage on {{ $labels.instance }}"
+          description: >
+            Memory usage on {{ $labels.instance }} exceeds 85%
+            for more than 5 minutes.
+            Current value: {{ printf "%.1f" $value }}%.
+            Consider restarting services or adding more memory.
+
+  # ── Group 3: Kubernetes Pod Health ──────────────────────────────────────
+  - name: kubernetes_pod_health
+    interval: 30s
+    rules:
+
+      # ── Alert 4: PodCrashLooping ─────────────────────────────────────────
+      # Fires when a pod's restart count is rapidly increasing.
+      # kube_pod_container_status_restarts_total is provided by kube-state-metrics.
+      # PREREQUISITE: Deploy kube-state-metrics in your cluster.
+      - alert: PodCrashLooping
+        expr: >
+          rate(kube_pod_container_status_restarts_total[15m]) * 60 * 15 > 0
+        for: 5m
+        labels:
+          severity: critical
+          team:     devops
+        annotations:
+          summary:     "Pod {{ $labels.pod }} is crash-looping"
+          description: >
+            Pod {{ $labels.namespace }}/{{ $labels.pod }}
+            container {{ $labels.container }} is restarting frequently.
+            Restart rate: {{ printf "%.2f" $value }} restarts in last 15 min.
+            Run: kubectl logs {{ $labels.pod }} -n {{ $labels.namespace }}
+
+      # ── Alert 5: PodNotReady ─────────────────────────────────────────────
+      # Fires when a pod has been in a non-Ready state for more than 5 minutes.
+      - alert: PodNotReady
+        expr: >
+          kube_pod_status_ready{condition="true"} == 0
+        for: 5m
+        labels:
+          severity: warning
+          team:     devops
+        annotations:
+          summary:     "Pod {{ $labels.pod }} is not ready"
+          description: >
+            Pod {{ $labels.namespace }}/{{ $labels.pod }} has been
+            in a non-Ready state for more than 5 minutes.
+            Run: kubectl describe pod {{ $labels.pod }} -n {{ $labels.namespace }}
+
+      # ── Alert 6: DeploymentReplicasMismatch ─────────────────────────────
+      # Fires when a deployment has fewer running replicas than desired.
+      - alert: DeploymentReplicasMismatch
+        expr: >
+          kube_deployment_spec_replicas
+          != kube_deployment_status_replicas_available
+        for: 5m
+        labels:
+          severity: warning
+          team:     devops
+        annotations:
+          summary:     "Deployment {{ $labels.deployment }} replica mismatch"
+          description: >
+            Deployment {{ $labels.namespace }}/{{ $labels.deployment }}
+            has {{ $value }} available replicas but desires
+            {{ with printf "kube_deployment_spec_replicas{deployment='%s',namespace='%s'}"
+               $labels.deployment $labels.namespace }}{{ . }}{{ end }}.

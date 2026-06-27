@@ -1,0 +1,130 @@
+# =============================================================================
+# nginx-deployment.yml — Nginx Kubernetes Deployment + LoadBalancer Service
+# =============================================================================
+# Responsible Role : Docker Engineer / CI-CD Engineer
+# Description      : Deploys the Nginx reverse proxy as a Kubernetes pod and
+#                    exposes it via an AWS ELB (LoadBalancer service) on port 80.
+#                    The nginx.conf is mounted from the nginx-configmap.yml.
+#
+# PREREQUISITES:
+#   Apply the ConfigMap first: kubectl apply -f nginx/nginx-configmap.yml
+#
+# SETUP STEPS:
+#   1. kubectl apply -f nginx/nginx-configmap.yml
+#   2. kubectl apply -f nginx/nginx-deployment.yml
+#
+# VERIFICATION:
+#   kubectl get pods -l app=nginx
+#   kubectl get svc nginx-service
+#   # Wait for EXTERNAL-IP, then:
+#   curl http://<EXTERNAL-IP>/health
+#   curl http://<EXTERNAL-IP>/
+# =============================================================================
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Deployment — manages Nginx pod lifecycle
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx-deployment
+  namespace: default
+  labels:
+    app: nginx
+    component: reverse-proxy
+spec:
+  # Run 2 replicas for high availability
+  replicas: 2
+
+  selector:
+    matchLabels:
+      app: nginx
+
+  # Rolling update strategy — update one pod at a time without downtime
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1        # Allow 1 extra pod during update
+      maxUnavailable: 0  # Never let availability drop below the replica count
+
+  template:
+    metadata:
+      labels:
+        app: nginx
+        component: reverse-proxy
+    spec:
+
+      containers:
+        - name: nginx
+          image: nginx:1.25-alpine   # Lightweight Alpine-based Nginx image
+          imagePullPolicy: Always
+
+          ports:
+            - name: http
+              containerPort: 80      # Port Nginx listens on inside the container
+              protocol: TCP
+
+          # Resource limits — prevent this pod from starving others
+          resources:
+            requests:
+              cpu:    "100m"   # 0.1 vCPU minimum
+              memory: "128Mi"
+            limits:
+              cpu:    "300m"   # 0.3 vCPU maximum
+              memory: "256Mi"
+
+          # ── Liveness probe — restart if Nginx hangs ───────────────────
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 80
+            initialDelaySeconds: 10  # Wait 10 s before first check
+            periodSeconds:       15  # Check every 15 s
+            failureThreshold:    3   # Restart after 3 consecutive failures
+
+          # ── Readiness probe — only send traffic when ready ─────────────
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 80
+            initialDelaySeconds: 5
+            periodSeconds:       10
+            failureThreshold:    3
+
+          # ── Volume mount — inject nginx.conf from ConfigMap ────────────
+          volumeMounts:
+            - name: nginx-config-volume
+              mountPath: /etc/nginx/nginx.conf  # Overwrites the default config
+              subPath:   nginx.conf             # Only mount this specific key
+
+      # ── Volumes ───────────────────────────────────────────────────────────
+      volumes:
+        - name: nginx-config-volume
+          configMap:
+            name: nginx-config    # Must match metadata.name in nginx-configmap.yml
+
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# Service — exposes Nginx externally via AWS Elastic Load Balancer
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: nginx-service
+  namespace: default
+  labels:
+    app: nginx
+  annotations:
+    # AWS-specific: provision an internet-facing NLB instead of classic ELB
+    service.beta.kubernetes.io/aws-load-balancer-type: "nlb"
+spec:
+  type: LoadBalancer          # Creates an AWS ELB automatically
+
+  selector:
+    app: nginx                # Routes to pods labeled app=nginx
+
+  ports:
+    - name:       http
+      protocol:   TCP
+      port:       80          # External port (what users/browsers use)
+      targetPort: 80          # Container port inside the Nginx pod

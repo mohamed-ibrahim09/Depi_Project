@@ -1,0 +1,139 @@
+# =============================================================================
+# k8s/deployment.yml — user-service Kubernetes Deployment
+# =============================================================================
+# Responsible Role : CI-CD Engineer / Docker Engineer
+# Description      : Deploys the user-service container with:
+#                      - 2 replicas for high availability
+#                      - Resource limits: cpu=500m, memory=512Mi
+#                      - Readiness + Liveness probes on /actuator/health
+#                      - Rolling update strategy
+#
+# SETUP STEPS:
+#   1. Build and push the image:
+#      docker build -t your-dockerhub/user-service:latest microservices/user-service/
+#      docker push your-dockerhub/user-service:latest
+#   2. kubectl apply -f microservices/user-service/k8s/deployment.yml
+#
+# VERIFICATION:
+#   kubectl get pods -l app=user-service
+#   kubectl describe deployment user-service-deployment
+#   kubectl logs deployment/user-service-deployment
+# =============================================================================
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: user-service-deployment
+  namespace: default
+  labels:
+    app:     user-service
+    version: "1.0"
+    tier:    backend
+spec:
+  # 2 replicas ensures availability during pod restarts or node failures
+  replicas: 2
+
+  selector:
+    matchLabels:
+      app: user-service
+
+  # Rolling update: update 1 pod at a time, never drop below 1 available
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge:       1
+      maxUnavailable: 0
+
+  template:
+    metadata:
+      labels:
+        app:     user-service
+        version: "1.0"
+      # Annotations for Prometheus auto-scraping (if using Prometheus Operator)
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port:   "8080"
+        prometheus.io/path:   "/user-service/actuator/prometheus"
+    spec:
+      # Anti-affinity: prefer scheduling pods on different nodes
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key:      app
+                      operator: In
+                      values:   ["user-service"]
+                topologyKey: kubernetes.io/hostname
+
+      containers:
+        - name:  user-service
+          # IMPORTANT: Change 'your-dockerhub-user' to your actual Docker Hub username
+          # The :${BUILD_NUMBER} tag is set by the Jenkinsfile during CI/CD
+          image:           your-dockerhub-user/user-service:latest
+          imagePullPolicy: Always   # Always pull to get the latest pushed image
+
+          ports:
+            - name:          http
+              containerPort: 8080
+              protocol:      TCP
+
+          # ── Environment variables ──────────────────────────────────────
+          env:
+            - name:  SPRING_PROFILES_ACTIVE
+              value: "production"
+            - name:  JAVA_OPTS
+              value: "-Xms256m -Xmx512m"
+            # Expose pod name and namespace to the app (useful for logging)
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+
+          # ── Resource limits ───────────────────────────────────────────
+          resources:
+            requests:
+              cpu:    "250m"    # Guaranteed minimum CPU
+              memory: "256Mi"   # Guaranteed minimum memory
+            limits:
+              cpu:    "500m"    # Cannot exceed 0.5 vCPU
+              memory: "512Mi"   # OOMKilled if exceeded
+
+          # ── Readiness probe ───────────────────────────────────────────
+          # Kubernetes only sends traffic when this returns 200.
+          # Spring Boot Actuator /health returns 200 when UP.
+          readinessProbe:
+            httpGet:
+              path: /user-service/actuator/health/readiness
+              port: 8080
+            initialDelaySeconds: 40    # Tomcat startup time
+            periodSeconds:       10
+            failureThreshold:    3
+            successThreshold:    1
+
+          # ── Liveness probe ────────────────────────────────────────────
+          # Kubernetes restarts the pod if this fails consecutively.
+          livenessProbe:
+            httpGet:
+              path: /user-service/actuator/health/liveness
+              port: 8080
+            initialDelaySeconds: 60    # Give extra time on first start
+            periodSeconds:       20
+            failureThreshold:    3
+            successThreshold:    1
+
+          # ── Startup probe ─────────────────────────────────────────────
+          # Gives the container extra time to start without triggering
+          # the liveness probe. Useful for slow Tomcat startups.
+          startupProbe:
+            httpGet:
+              path: /user-service/actuator/health
+              port: 8080
+            failureThreshold:    10    # 10 * 10s = 100s total startup window
+            periodSeconds:       10

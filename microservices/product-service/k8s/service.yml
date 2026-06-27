@@ -1,0 +1,27 @@
+# =============================================================================
+# k8s/service.yml — product-service Kubernetes ClusterIP Service
+# =============================================================================
+# Responsible Role : CI-CD Engineer
+# DNS name: product-service:8080 (accessible from within the cluster)
+#
+# SETUP STEPS:
+#   kubectl apply -f microservices/product-service/k8s/service.yml
+# =============================================================================
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: product-service
+  namespace: default
+  labels:
+    app:  product-service
+    tier: backend
+spec:
+  type: ClusterIP
+  selector:
+    app: product-service
+  ports:
+    - name:       http
+      protocol:   TCP
+      port:       8080
+      targetPort: 8080

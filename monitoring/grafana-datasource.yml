@@ -1,0 +1,68 @@
+# =============================================================================
+# grafana-datasource.yml — Grafana Provisioning Datasource Configuration
+# =============================================================================
+# Responsible Role : Monitoring Engineer
+# Description      : Auto-provisions Prometheus as the default Grafana datasource.
+#                    Grafana reads YAML files from /etc/grafana/provisioning/datasources/
+#                    and automatically creates/updates datasources on startup.
+#                    No manual UI configuration needed!
+#
+# USAGE:
+#   Option A (Kubernetes): This config is embedded in grafana-deployment.yml ConfigMap.
+#   Option B (Standalone): Copy to /etc/grafana/provisioning/datasources/datasource.yml
+#                          then: sudo systemctl restart grafana-server
+#
+# VERIFICATION:
+#   After Grafana starts, go to:
+#   http://<grafana-url>:3000 → Configuration → Data Sources
+#   You should see "Prometheus" listed with a green "Data source is working" message.
+# =============================================================================
+
+apiVersion: 1
+
+# List of datasources to provision
+datasources:
+
+  # ── Primary Prometheus datasource ─────────────────────────────────────────
+  - name:      Prometheus
+    type:      prometheus            # Grafana built-in Prometheus plugin type
+    access:    proxy                 # 'proxy' = Grafana server makes the request
+                                     # 'direct' = Browser makes the request (avoid)
+
+    # URL to Prometheus — uses Kubernetes DNS name (ClusterIP service)
+    url:       http://prometheus-service:9090
+
+    # Make this the default datasource for all dashboards
+    isDefault: true
+
+    # Allow users to edit this datasource in the UI
+    editable:  true
+
+    # ── JSON data (advanced options) ─────────────────────────────────────────
+    jsonData:
+      # Minimum step interval — should match prometheus.yml scrape_interval
+      timeInterval: "15s"
+
+      # Use POST for queries (more reliable for large query bodies)
+      httpMethod: "POST"
+
+      # Query timeout (default: 60s)
+      queryTimeout: "60s"
+
+      # Enable exemplar support (for distributed tracing correlation)
+      exemplarTraceIdDestinations: []
+
+    # Version for diff-based updates (increment when changing settings)
+    version: 1
+
+  # ── Example: Add a second datasource (e.g., for alerting with Alertmanager)
+  # Uncomment if you deploy Alertmanager:
+  #
+  # - name:    Alertmanager
+  #   type:    alertmanager
+  #   access:  proxy
+  #   url:     http://alertmanager-service:9093
+  #   editable: true
+  #   jsonData:
+  #     handleGrafanaManagedAlerts: false
+  #     implementation: prometheus

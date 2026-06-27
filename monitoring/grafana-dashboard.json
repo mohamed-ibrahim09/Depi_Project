@@ -1,0 +1,433 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "description": "Prometheus datasource — configured via grafana-datasource.yml",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "__requires": [
+    { "type": "grafana",    "id": "grafana",    "name": "Grafana",    "version": "10.0.0" },
+    { "type": "datasource", "id": "prometheus", "name": "Prometheus", "version": "1.0.0" },
+    { "type": "panel",      "id": "gauge",      "name": "Gauge",      "version": "" },
+    { "type": "panel",      "id": "stat",       "name": "Stat",       "version": "" },
+    { "type": "panel",      "id": "timeseries", "name": "Time series","version": "" },
+    { "type": "panel",      "id": "table",      "name": "Table",      "version": "" }
+  ],
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": { "type": "grafana", "uid": "-- Grafana --" },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "CI/CD Pipeline Monitoring Dashboard — Jenkins, regapp, Kubernetes, and host metrics",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+
+    // =========================================================================
+    // ROW 1: System Resource Gauges
+    // =========================================================================
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 100,
+      "title": "🖥️ System Resources",
+      "type": "row"
+    },
+
+    // ── Panel 1: CPU Usage Gauge ───────────────────────────────────────────
+    {
+      "id": 1,
+      "title": "CPU Usage",
+      "description": "Average CPU usage across all scraped nodes (node_exporter)",
+      "type": "gauge",
+      "gridPos": { "h": 8, "w": 6, "x": 0, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit":  "percent",
+          "min":   0,
+          "max":   100,
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green",  "value": null },
+              { "color": "yellow", "value": 60 },
+              { "color": "orange", "value": 80 },
+              { "color": "red",    "value": 90 }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs":  ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "orientation":  "auto",
+        "showThresholdLabels": false,
+        "showThresholdMarkers": true
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "(1 - avg(rate(node_cpu_seconds_total{mode=\"idle\"}[5m]))) * 100",
+          "legendFormat": "CPU Usage %",
+          "refId": "A",
+          "instant": true
+        }
+      ]
+    },
+
+    // ── Panel 2: Memory Usage Gauge ───────────────────────────────────────
+    {
+      "id": 2,
+      "title": "Memory Usage",
+      "description": "Average memory usage across all scraped nodes",
+      "type": "gauge",
+      "gridPos": { "h": 8, "w": 6, "x": 6, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min":  0,
+          "max":  100,
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green",  "value": null },
+              { "color": "yellow", "value": 65 },
+              { "color": "orange", "value": 80 },
+              { "color": "red",    "value": 90 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs":  ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "auto",
+        "showThresholdLabels": false,
+        "showThresholdMarkers": true
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "((node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes) / node_memory_MemTotal_bytes) * 100",
+          "legendFormat": "Memory Usage %",
+          "refId": "A",
+          "instant": true
+        }
+      ]
+    },
+
+    // ── Panel 3: Running Pod Count (Stat) ─────────────────────────────────
+    {
+      "id": 3,
+      "title": "Running Pods",
+      "description": "Total number of pods in Running state across all namespaces",
+      "type": "stat",
+      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode":       "fixed",
+            "fixedColor": "blue"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red",   "value": null },
+              { "color": "green", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode":    "value",
+        "graphMode":    "area",
+        "justifyMode":  "center",
+        "orientation":  "auto",
+        "reduceOptions": {
+          "calcs":  ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "count(kube_pod_status_phase{phase=\"Running\"})",
+          "legendFormat": "Running Pods",
+          "refId": "A",
+          "instant": true
+        }
+      ]
+    },
+
+    // ── Panel 4: Prometheus Scrape Targets Up (Stat) ──────────────────────
+    {
+      "id": 4,
+      "title": "Targets UP",
+      "description": "Number of Prometheus scrape targets that are currently UP",
+      "type": "stat",
+      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red",    "value": null },
+              { "color": "yellow", "value": 1 },
+              { "color": "green",  "value": 5 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode":   "background",
+        "graphMode":   "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs":  ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "count(up == 1)",
+          "legendFormat": "Targets UP",
+          "refId": "A",
+          "instant": true
+        }
+      ]
+    },
+
+    // =========================================================================
+    // ROW 2: HTTP Traffic
+    // =========================================================================
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 9 },
+      "id": 101,
+      "title": "🌐 HTTP Traffic",
+      "type": "row"
+    },
+
+    // ── Panel 5: HTTP Request Rate (Time Series) ──────────────────────────
+    {
+      "id": 5,
+      "title": "HTTP Request Rate (req/s)",
+      "description": "Incoming HTTP request rate to the regapp over time. Requires Micrometer metrics exposed at /actuator/prometheus.",
+      "type": "timeseries",
+      "gridPos": { "h": 9, "w": 24, "x": 0, "y": 10 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "color":  { "mode": "palette-classic" },
+          "unit":   "reqps",
+          "custom": {
+            "lineWidth":       2,
+            "fillOpacity":     15,
+            "pointSize":       5,
+            "showPoints":      "auto",
+            "spanNulls":       false,
+            "lineInterpolation": "linear"
+          },
+          "thresholds": {
+            "mode":  "absolute",
+            "steps": [{ "color": "green", "value": null }]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip":  { "mode": "multi",  "sort": "desc" },
+        "legend":   { "displayMode": "list", "placement": "bottom", "showLegend": true }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "rate(http_server_requests_seconds_count{job=\"regapp\"}[5m])",
+          "legendFormat": "{{method}} {{uri}} ({{status}})",
+          "refId": "A"
+        }
+      ]
+    },
+
+    // =========================================================================
+    // ROW 3: Jenkins CI/CD Status
+    // =========================================================================
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 19 },
+      "id": 102,
+      "title": "🔧 Jenkins Build Status",
+      "type": "row"
+    },
+
+    // ── Panel 6: Jenkins Build Status (Table) ────────────────────────────
+    {
+      "id": 6,
+      "title": "Jenkins Build Metrics",
+      "description": "Jenkins job execution counts and durations. Requires Jenkins Prometheus Metrics plugin.",
+      "type": "table",
+      "gridPos": { "h": 9, "w": 24, "x": 0, "y": 20 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red",   "value": 1 }
+            ]
+          },
+          "custom": {
+            "align":       "auto",
+            "displayMode": "auto",
+            "inspect":     false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Value #A" },
+            "properties": [
+              { "id": "displayName", "value": "Total Builds" },
+              { "id": "unit",        "value": "short" }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Value #B" },
+            "properties": [
+              { "id": "displayName", "value": "Build Duration (s)" },
+              { "id": "unit",        "value": "s" }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "footer":       { "show": false, "reducer": ["sum"], "fields": "" },
+        "showHeader":   true,
+        "sortBy":       [{ "displayName": "Total Builds", "desc": true }]
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "jenkins_builds_last_build_result_ordinal",
+          "legendFormat": "{{jenkins_job}}",
+          "refId": "A",
+          "instant": true
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "jenkins_builds_last_build_duration_milliseconds / 1000",
+          "legendFormat": "{{jenkins_job}}",
+          "refId": "B",
+          "instant": true
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        }
+      ]
+    }
+
+  ],
+
+  "refresh": "30s",
+  "schemaVersion": 38,
+  "tags": ["cicd", "kubernetes", "prometheus", "jenkins", "regapp"],
+  "templating": {
+    "list": [
+      {
+        "current": {},
+        "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+        "definition": "label_values(up, job)",
+        "hide":  0,
+        "includeAll": true,
+        "label": "Job",
+        "multi": true,
+        "name":  "job",
+        "options": [],
+        "query": {
+          "query": "label_values(up, job)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 2,
+        "sort":    1,
+        "type":    "query"
+      },
+      {
+        "current": {},
+        "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+        "definition": "label_values(node_cpu_seconds_total, instance)",
+        "hide":  0,
+        "includeAll": true,
+        "label": "Instance",
+        "multi": true,
+        "name":  "instance",
+        "options": [],
+        "query": {
+          "query": "label_values(node_cpu_seconds_total, instance)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 2,
+        "sort":    1,
+        "type":    "query"
+      }
+    ]
+  },
+  "time":     { "from": "now-1h", "to": "now" },
+  "timepicker": {},
+  "timezone": "browser",
+  "title":    "CI/CD Pipeline — Monitoring Dashboard",
+  "uid":      "cicd-monitoring-v1",
+  "version":  1
+}

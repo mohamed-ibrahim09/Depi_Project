@@ -1,0 +1,41 @@
+# =============================================================================
+# k8s/service.yml — user-service Kubernetes ClusterIP Service
+# =============================================================================
+# Responsible Role : CI-CD Engineer
+# Description      : Exposes the user-service pods internally within the cluster.
+#                    Other services (order-service, API gateway, Nginx) can
+#                    call this service by DNS name: user-service:8080
+#
+# SETUP STEPS:
+#   kubectl apply -f microservices/user-service/k8s/service.yml
+#
+# VERIFICATION:
+#   kubectl get svc user-service
+#   kubectl describe svc user-service
+#   # Test from another pod:
+#   kubectl run test-pod --rm -it --image=curlimages/curl -- \
+#     curl http://user-service:8080/user-service/actuator/health
+# =============================================================================
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: user-service
+  namespace: default
+  labels:
+    app:  user-service
+    tier: backend
+spec:
+  # ClusterIP = internal access only (recommended for microservice-to-microservice)
+  # If you need external access, change to LoadBalancer or add an Ingress rule
+  type: ClusterIP
+
+  # Route traffic to pods with this label
+  selector:
+    app: user-service
+
+  ports:
+    - name:       http
+      protocol:   TCP
+      port:       8080          # Port other services use to call user-service
+      targetPort: 8080          # Container port defined in the Deployment

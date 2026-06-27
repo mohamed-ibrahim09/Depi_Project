@@ -1,0 +1,135 @@
+# =============================================================================
+# prometheus.yml — Prometheus Main Configuration File
+# =============================================================================
+# Responsible Role : Monitoring Engineer
+# Description      : Configures Prometheus scrape targets for:
+#                      - The regapp Java application (port 8080)
+#                      - node_exporter on each host (port 9100)
+#                      - Jenkins metrics endpoint (port 8080/prometheus)
+#                      - Kubernetes API server (cluster internal)
+#                    Also references the alerting rules file.
+#
+# SETUP STEPS (Kubernetes deployment):
+#   1. kubectl apply -f monitoring/prometheus-deployment.yml
+#      (This file is embedded in the ConfigMap inside that manifest)
+#
+# SETUP STEPS (Ansible / standalone):
+#   1. Copy this file to /etc/prometheus/prometheus.yml on the monitoring node
+#   2. sudo systemctl restart prometheus
+#
+# VERIFICATION:
+#   # Port-forward to access Prometheus UI locally
+#   kubectl port-forward svc/prometheus-service 9090:9090
+#   # Then open:  http://localhost:9090/targets
+#   # All targets should show state = UP
+# =============================================================================
+
+# ── Global settings (apply to all scrape jobs unless overridden) ─────────────
+global:
+  scrape_interval:     15s   # How often Prometheus scrapes each target
+  evaluation_interval: 15s   # How often alerting rules are evaluated
+  scrape_timeout:      10s   # Maximum time to wait for a scrape response
+
+  # Labels added to every time series and alert from this Prometheus instance
+  external_labels:
+    cluster:     'eks-regapp-cluster'   # Change to your EKS cluster name
+    environment: 'production'
+
+# ── Alertmanager configuration ───────────────────────────────────────────────
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            # If you deploy Alertmanager, point here.
+            # Remove or comment out if not using Alertmanager yet.
+            - 'alertmanager-service:9093'
+
+# ── Alerting rules files ─────────────────────────────────────────────────────
+# Prometheus evaluates all .yml files in this list at evaluation_interval.
+rule_files:
+  - '/etc/prometheus/alert_rules.yml'   # Our custom alerting rules (Part 3b)
+
+# =============================================================================
+# SCRAPE CONFIGURATIONS
+# Each job defines what to monitor and how.
+# =============================================================================
+scrape_configs:
+
+  # ── 1. The regapp application ─────────────────────────────────────────────
+  # The Spring Boot app exposes Prometheus metrics at /actuator/prometheus
+  # (requires spring-boot-starter-actuator + micrometer-registry-prometheus).
+  - job_name: 'regapp'
+    metrics_path: '/actuator/prometheus'  # Spring Actuator Prometheus endpoint
+    scrape_interval: 15s
+    static_configs:
+      - targets:
+          - 'regapp-service:8080'         # Kubernetes ClusterIP service name
+        labels:
+          service:     'regapp'
+          environment: 'production'
+
+  # ── 2. Node Exporter — host-level OS metrics ──────────────────────────────
+  # node_exporter must be installed on each monitored host (see setup_monitoring.yml)
+  - job_name: 'node-exporter'
+    scrape_interval: 15s
+    static_configs:
+      - targets:
+          # Replace with actual IPs of your EC2 worker nodes / Ansible server
+          - 'ansible-server-ip:9100'      # Ansible management server
+          - 'k8s-worker-node-1-ip:9100'   # EKS worker node 1
+          - 'k8s-worker-node-2-ip:9100'   # EKS worker node 2
+        labels:
+          service: 'node-exporter'
+
+  # ── 3. Jenkins — CI/CD pipeline metrics ───────────────────────────────────
+  # Requires the "Prometheus Metrics" plugin installed in Jenkins.
+  # Plugin exposes metrics at: http://<jenkins-host>:8080/prometheus
+  - job_name: 'jenkins'
+    metrics_path: '/prometheus'
+    scrape_interval: 30s   # Jenkins metrics don't change as frequently
+    static_configs:
+      - targets:
+          - 'jenkins-server-ip:8080'      # Replace with your Jenkins server IP/hostname
+        labels:
+          service: 'jenkins'
+
+  # ── 4. Kubernetes API Server ──────────────────────────────────────────────
+  # Scrapes the K8s API server's built-in /metrics endpoint.
+  # Uses the service account token Prometheus runs with inside the cluster.
+  - job_name: 'kubernetes-apiservers'
+    kubernetes_sd_configs:
+      - role: endpoints               # Auto-discover API server endpoints
+    scheme: https
+    tls_config:
+      ca_file:             /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      insecure_skip_verify: false
+    bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+    relabel_configs:
+      # Only scrape the default/kubernetes service (the API server)
+      - source_labels: [__meta_kubernetes_namespace,
+                        __meta_kubernetes_service_name,
+                        __meta_kubernetes_endpoint_port_name]
+        action: keep
+        regex:  default;kubernetes;https
+
+  # ── 5. Kubernetes Nodes (kubelet) ─────────────────────────────────────────
+  - job_name: 'kubernetes-nodes'
+    kubernetes_sd_configs:
+      - role: node
+    scheme: https
+    tls_config:
+      ca_file:             /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      insecure_skip_verify: true    # Required for some EKS node configs
+    bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+    relabel_configs:
+      - action: labelmap
+        regex:  __meta_kubernetes_node_label_(.+)
+
+  # ── 6. Prometheus itself — self-monitoring ────────────────────────────────
+  - job_name: 'prometheus'
+    scrape_interval: 15s
+    static_configs:
+      - targets:
+          - 'localhost:9090'
+        labels:
+          service: 'prometheus'
