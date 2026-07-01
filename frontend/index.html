@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html>
+<head><title>CI/CD Demo</title></head>
+<body style="font-family: sans-serif; text-align:center; margin-top:50px;">
+  <h1>Smart CI/CD Pipeline Demo</h1>
+  <p id="output">Loading backend data...</p>
+  <script>
+    fetch('/api/data')
+      .then(r => r.json())
+      .then(d => {
+        document.getElementById('output').innerText =
+          d.message + " | host: " + d.hostname + " | " + d.time;
+      })
+      .catch(e => document.getElementById('output').innerText = "Error: " + e);
+  </script>
+</body>
+</html>
